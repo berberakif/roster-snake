@@ -97,9 +97,6 @@ const resizePlayers = (current: Player[], nextCount: number): Player[] => {
   return [...trimmed, ...additions];
 };
 
-const createEmptySchedule = (playerCount: number, periodCount: number): ScheduleMatrix =>
-  Array.from({ length: playerCount }, () => Array(periodCount).fill(false));
-
 const cloneSchedule = (matrix: ScheduleMatrix): ScheduleMatrix => matrix.map((row) => row.slice());
 
 const ensureScheduleShape = (
