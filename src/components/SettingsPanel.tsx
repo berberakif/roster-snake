@@ -1,236 +1,134 @@
-import type { ChangeEvent } from 'react';
 import type { Player, Settings } from '../types';
-
-export type RulePresetOption = {
-  id: string;
-  label: string;
-  description: string;
-};
 
 type Props = {
   settings: Settings;
   players: Player[];
   onPlayerCountChange: (count: number) => void;
-  onPeriodCountChange: (count: number) => void;
-  onBreakAfterChange: (value: number) => void;
-  onRuleChange: (changes: Partial<Settings>) => void;
   onPlayerNameChange: (playerId: string, name: string) => void;
-  onPlayerRatingChange: (playerId: string, rating: number) => void;
-  onPlayerNoteChange: (playerId: string, note: string) => void;
-  presets: RulePresetOption[];
-  currentPresetId: string;
-  onPresetSelect: (presetId: string) => void;
+  onToggleInjury: (playerId: string) => void;
+  onToggleMinimizeRuns: (value: boolean) => void;
+  onGenerateSnake: () => void;
+  onGenerateRandom: () => void;
 };
 
-const parseOptionalNumber = (event: ChangeEvent<HTMLInputElement>) => {
-  const { value } = event.target;
-  if (value === '') {
-    return null;
-  }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isNaN(parsed) ? null : parsed;
-};
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
 
 export const SettingsPanel = ({
   settings,
   players,
   onPlayerCountChange,
-  onPeriodCountChange,
-  onBreakAfterChange,
-  onRuleChange,
   onPlayerNameChange,
-  onPlayerRatingChange,
-  onPlayerNoteChange,
-  presets,
-  currentPresetId,
-  onPresetSelect,
+  onToggleInjury,
+  onToggleMinimizeRuns,
+  onGenerateSnake,
+  onGenerateRandom,
 }: Props) => {
-  const handleOptionalChange =
-    (key: keyof Settings) => (event: ChangeEvent<HTMLInputElement>) => {
-      const value = parseOptionalNumber(event);
-      onRuleChange({ [key]: value } as Partial<Settings>);
-    };
-
-  const activePreset = presets.find((preset) => preset.id === currentPresetId);
+  const maxPlayers = 16;
+  const minPlayers = 5;
+  const injuryLimit = 2;
+  const injuryLimitReached = settings.injuredPlayerIds.length >= injuryLimit;
 
   return (
     <section className="panel settings-panel">
       <h2 className="panel-title">Setup</h2>
       <div className="field-group">
-        <label className="field">
-          <span>Rule preset</span>
-          <select
-            value={currentPresetId}
-            onChange={(event) => onPresetSelect(event.target.value)}
-          >
-            <option value="custom">Custom</option>
-            {presets.map((preset) => (
-              <option key={preset.id} value={preset.id}>
-                {preset.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        {activePreset && (
-          <p className="preset-description">{activePreset.description}</p>
-        )}
+        <div className="field">
+          <span>Players on roster</span>
+          <div className="step-input" role="group" aria-label="Adjust player count">
+            <button
+              type="button"
+              onClick={() => onPlayerCountChange(clamp(settings.playerCount - 1, minPlayers, maxPlayers))}
+              aria-label="Decrease players"
+              disabled={settings.playerCount <= minPlayers}
+            >
+              −
+            </button>
+            <div className="step-value">{settings.playerCount}</div>
+            <button
+              type="button"
+              onClick={() => onPlayerCountChange(clamp(settings.playerCount + 1, minPlayers, maxPlayers))}
+              aria-label="Increase players"
+              disabled={settings.playerCount >= maxPlayers}
+            >
+              +
+            </button>
+          </div>
+          <p className="step-helper">Basketball uses five players per period across eight periods.</p>
+        </div>
+        <div className="field">
+          <span>Rotation summary</span>
+          <p className="summary-copy">
+            Everyone should appear between <strong>{settings.minTotal}</strong> and{' '}
+            <strong>{settings.maxTotal}</strong> periods.
+          </p>
+          {settings.minimizeRuns ? (
+            <p className="summary-copy">Consecutive runs capped at {settings.maxConsecutive ?? '—'}.</p>
+          ) : (
+            <p className="summary-copy">Enable streak control to spread minutes across halves.</p>
+          )}
+        </div>
       </div>
+
+      <div className="mode-actions">
+        <button type="button" onClick={onGenerateSnake}>
+          Quick snake order
+        </button>
+        <button type="button" onClick={onGenerateRandom}>
+          Random rotation
+        </button>
+      </div>
+
       <div className="field-group">
-        <label className="field">
-          <span>Players</span>
+        <label className="toggle-field">
           <input
-            type="number"
-            min={5}
-            max={16}
-            value={settings.playerCount}
-            onChange={(event) => {
-              const next = Number.parseInt(event.target.value, 10) || 1;
-              onPlayerCountChange(Math.max(5, Math.min(next, 16)));
-            }}
+            type="checkbox"
+            checked={settings.minimizeRuns}
+            onChange={(event) => onToggleMinimizeRuns(event.target.checked)}
           />
-        </label>
-        <label className="field">
-          <span>Periods</span>
-          <input
-            type="number"
-            min={1}
-            max={20}
-            value={settings.periodCount}
-            onChange={(event) => {
-              const next = Number.parseInt(event.target.value, 10) || 1;
-              onPeriodCountChange(Math.max(1, Math.min(next, 20)));
-            }}
-          />
-        </label>
-        <label className="field">
-          <span>Break After Period</span>
-          <input
-            type="number"
-            min={0}
-            max={Math.max(settings.periodCount - 1, 0)}
-            value={settings.breakAfter}
-            onChange={(event) => {
-              const next = Number.parseInt(event.target.value, 10);
-              const safeValue = Number.isNaN(next)
-                ? 0
-                : Math.max(0, Math.min(next, Math.max(settings.periodCount - 1, 0)));
-              onBreakAfterChange(safeValue);
-            }}
-          />
+          <span>Keep streaks as short as possible</span>
         </label>
       </div>
 
       <div className="field-group">
         <div className="field">
-          <span>Players on court</span>
-          <div className="readonly-chip">5 (basketball)</div>
+          <span>Injured players (max {injuryLimit})</span>
+          <div className="injury-grid" role="group" aria-label="Injured players">
+            {players.map((player) => {
+              const isInjured = settings.injuredPlayerIds.includes(player.id);
+              const disabled = !isInjured && injuryLimitReached;
+              return (
+                <button
+                  type="button"
+                  key={player.id}
+                  className={`injury-pill ${isInjured ? 'is-active' : ''}`}
+                  onClick={() => onToggleInjury(player.id)}
+                  disabled={disabled}
+                  aria-pressed={isInjured}
+                  aria-label={
+                    isInjured ? `Remove ${player.name} from injured` : `Mark ${player.name} as injured`
+                  }
+                >
+                  {player.name}
+                </button>
+              );
+            })}
+          </div>
+          <p className="step-helper">Injured players skip back-to-back quarters except halftime.</p>
         </div>
-      </div>
-
-      <div className="field-group">
-        <label className="field">
-          <span>Max Consecutive (All)</span>
-          <input
-            type="number"
-            min={1}
-            placeholder="No limit"
-            value={settings.maxConsecutive ?? ''}
-            onChange={handleOptionalChange('maxConsecutive')}
-          />
-        </label>
-        <label className="field">
-          <span>Max consecutive H1</span>
-          <input
-            type="number"
-            min={1}
-            placeholder="No limit"
-            value={settings.maxConsecutiveH1 ?? ''}
-            onChange={handleOptionalChange('maxConsecutiveH1')}
-          />
-        </label>
-        <label className="field">
-          <span>Max consecutive H2</span>
-          <input
-            type="number"
-            min={1}
-            placeholder="No limit"
-            value={settings.maxConsecutiveH2 ?? ''}
-            onChange={handleOptionalChange('maxConsecutiveH2')}
-          />
-        </label>
-        <label className="field checkbox-field">
-          <input
-            type="checkbox"
-            checked={settings.allowAcrossBreak}
-            onChange={(event) => onRuleChange({ allowAcrossBreak: event.target.checked })}
-          />
-          <span>Allow across break</span>
-        </label>
-      </div>
-
-      <div className="field-group">
-        <label className="field">
-          <span>Min total per player</span>
-          <input
-            type="number"
-            min={0}
-            placeholder="No minimum"
-            value={settings.minTotal ?? ''}
-            onChange={handleOptionalChange('minTotal')}
-          />
-        </label>
-        <label className="field">
-          <span>Max total per player</span>
-          <input
-            type="number"
-            min={1}
-            placeholder="No maximum"
-            value={settings.maxTotal ?? ''}
-            onChange={handleOptionalChange('maxTotal')}
-          />
-        </label>
       </div>
 
       <h3 className="panel-subtitle">Players</h3>
       <div className="players-editor">
         {players.map((player, index) => (
-          <div className="player-field" key={player.id}>
-            <div className="player-field-header">
-              <span className="player-index">{index + 1}.</span>
-              <input
-                type="text"
-                aria-label={`Player ${index + 1} name`}
-                value={player.name}
-                onChange={(event) => onPlayerNameChange(player.id, event.target.value)}
-              />
-              <span className="swatch" style={{ backgroundColor: player.color }} aria-hidden />
-            </div>
-            <div className="player-field-grid">
-              <label className="field">
-                <span>Rating</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={5}
-                  step={1}
-                  value={player.rating}
-                  onChange={(event) => {
-                    const next = Number.parseInt(event.target.value, 10) || 1;
-                    onPlayerRatingChange(player.id, Math.max(1, Math.min(next, 5)));
-                  }}
-                />
-              </label>
-              <label className="field player-note">
-                <span>Note</span>
-                <input
-                  type="text"
-                  value={player.note}
-                  placeholder="Optional"
-                  onChange={(event) => onPlayerNoteChange(player.id, event.target.value)}
-                />
-              </label>
-            </div>
-          </div>
+          <label className="player-row" key={player.id}>
+            <span className="player-index">{index + 1}.</span>
+            <input
+              type="text"
+              value={player.name}
+              onChange={(event) => onPlayerNameChange(player.id, event.target.value)}
+              placeholder="Player name"
+            />
+          </label>
         ))}
       </div>
     </section>

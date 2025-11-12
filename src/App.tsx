@@ -1,34 +1,61 @@
 import type { ChangeEventHandler } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { AnalyticsPanel } from './components/AnalyticsPanel';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RosterBoard } from './components/RosterBoard';
-import { SettingsPanel, type RulePresetOption } from './components/SettingsPanel';
-import {
-  generateBalancedSchedule,
-  generateKeyPeriodSchedule,
-  generateRandomSchedule,
-  generateSnakeSchedule,
-} from './utils/assignment';
+import { SettingsPanel } from './components/SettingsPanel';
+import { generateConstrainedRandomSchedule, generateSnakeSchedule } from './utils/assignment';
 import type { Player, ScheduleMatrix, Settings, SnapshotBundle } from './types';
 import { buildColorPalette } from './utils/colors';
-import { computeAppearanceCounts, evaluateViolations } from './utils/rules';
+import { evaluateViolations } from './utils/rules';
 import { loadRosterSnapshot, saveRosterSnapshot } from './utils/storage';
 import './App.css';
 
-const DEFAULT_SETTINGS: Settings = {
-  playerCount: 10,
-  periodCount: 8,
-  activePerPeriod: 5,
-  breakAfter: 4,
-  maxConsecutive: null,
-  maxConsecutiveH1: null,
-  maxConsecutiveH2: null,
-  allowAcrossBreak: false,
-  minTotal: null,
-  maxTotal: null,
+const ACTIVE_PER_PERIOD = 5;
+const TOTAL_PERIODS = 8;
+type RotationMode = 'snake' | 'random';
+type RefreshOptions = {
+  players?: Player[];
+  settings?: Settings;
+  addHistory?: boolean;
+  message?: string | null;
+  silent?: boolean;
 };
 
-const ACTIVE_PER_PERIOD = 5;
+const deriveAutoLimits = (playerCount: number, periodCount: number, activePerPeriod: number) => {
+  if (playerCount <= 0) {
+    return { minTotal: 0, maxTotal: 0, maxConsecutive: null };
+  }
+  if (playerCount <= activePerPeriod) {
+    return { minTotal: periodCount, maxTotal: periodCount, maxConsecutive: null };
+  }
+  const totalSlots = periodCount * activePerPeriod;
+  const average = totalSlots / playerCount;
+  const minTotal = Math.max(1, Math.round(Math.max(average - 1, 0)));
+  const maxTotal = Math.min(periodCount, Math.round(average + 1));
+  const maxConsecutive = Math.max(2, Math.ceil(maxTotal / 2));
+  return { minTotal, maxTotal, maxConsecutive };
+};
+
+const applyAutoLimits = (settings: Settings): Settings => {
+  const limits = deriveAutoLimits(settings.playerCount, settings.periodCount, settings.activePerPeriod);
+  return {
+    ...settings,
+    minTotal: limits.minTotal,
+    maxTotal: limits.maxTotal,
+    maxConsecutive: settings.minimizeRuns ? limits.maxConsecutive : null,
+  };
+};
+
+const DEFAULT_SETTINGS: Settings = applyAutoLimits({
+  playerCount: 10,
+  periodCount: TOTAL_PERIODS,
+  activePerPeriod: ACTIVE_PER_PERIOD,
+  breakAfter: 4,
+  minTotal: 0,
+  maxTotal: 0,
+  maxConsecutive: null,
+  injuredPlayerIds: [],
+  minimizeRuns: false,
+});
 
 const makeRandomId = (prefix: string) => {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
@@ -39,56 +66,41 @@ const makeRandomId = (prefix: string) => {
 
 const makePlayerId = () => makeRandomId('player');
 
-type RulePreset = RulePresetOption & {
-  generate: (context: { players: Player[]; settings: Settings }) => ScheduleMatrix;
-};
-
-const RULE_PRESETS: RulePreset[] = [
-  {
-    id: 'random-assign',
-    label: 'Random assignment',
-    description: 'Shuffle all eligible shifts while keeping per-period limits intact.',
-    generate: generateRandomSchedule,
-  },
-  {
-    id: 'balanced-power',
-    label: 'Power-balanced rotation',
-    description: 'Distribute stronger players evenly across periods to balance total rating.',
-    generate: generateBalancedSchedule,
-  },
-  {
-    id: 'anchor-key-periods',
-    label: 'Anchor key periods',
-    description: 'Prioritise elite players in opening, post-break, and closing periods.',
-    generate: generateKeyPeriodSchedule,
-  },
-  {
-    id: 'snake-order',
-    label: 'Deterministic snake order',
-    description: 'Apply a classic snake-draft pattern for even, predictable rotations.',
-    generate: generateSnakeSchedule,
-  },
-];
-
-const PRESET_OPTIONS: RulePresetOption[] = RULE_PRESETS.map(({ id, label, description }) => ({
-  id,
-  label,
-  description,
-}));
-
 const createInitialPlayers = (count: number): Player[] => {
   const palette = buildColorPalette(count);
   return Array.from({ length: count }, (_, index) => ({
     id: makePlayerId(),
     name: `Player ${index + 1}`,
     color: palette[index],
-    rating: 3,
-    note: '',
   }));
+};
+
+const resizePlayers = (current: Player[], nextCount: number): Player[] => {
+  const palette = buildColorPalette(nextCount);
+  const trimmed = current.slice(0, nextCount).map((player, index) => ({
+    ...player,
+    color: palette[index],
+  }));
+
+  if (nextCount <= current.length) {
+    return trimmed;
+  }
+
+  const additions = Array.from({ length: nextCount - current.length }, (_, offset) => {
+    const index = current.length + offset;
+    return {
+      id: makePlayerId(),
+      name: `Player ${index + 1}`,
+      color: palette[index],
+    };
+  });
+  return [...trimmed, ...additions];
 };
 
 const createEmptySchedule = (playerCount: number, periodCount: number): ScheduleMatrix =>
   Array.from({ length: playerCount }, () => Array(periodCount).fill(false));
+
+const cloneSchedule = (matrix: ScheduleMatrix): ScheduleMatrix => matrix.map((row) => row.slice());
 
 const ensureScheduleShape = (
   schedule: ScheduleMatrix,
@@ -110,13 +122,6 @@ const ensureScheduleShape = (
   });
 };
 
-const sanitizeNullable = (value: unknown): number | null => {
-  if (typeof value !== 'number' || Number.isNaN(value)) {
-    return null;
-  }
-  return value;
-};
-
 const normalizeImportedPayload = (payload: SnapshotBundle): {
   players: Player[];
   settings: Settings;
@@ -127,20 +132,13 @@ const normalizeImportedPayload = (payload: SnapshotBundle): {
   }
 
   const cappedPlayers = Math.min(Math.max(payload.players.length, 1), 16);
-  const fallbackPeriodCount = payload.schedule[0]?.length ?? DEFAULT_SETTINGS.periodCount;
-  const rawPeriodCount = payload.settings.periodCount ?? fallbackPeriodCount;
-  const cappedPeriods = Math.min(Math.max(rawPeriodCount, 1), 20);
+  const cappedPeriods = TOTAL_PERIODS;
 
   const palette = buildColorPalette(cappedPlayers);
   const players: Player[] = payload.players.slice(0, cappedPlayers).map((player, index) => ({
     id: player.id ?? makePlayerId(),
     name: player.name?.trim() ? player.name : `Player ${index + 1}`,
     color: player.color ?? palette[index],
-    rating:
-      typeof (player as Player).rating === 'number'
-        ? Math.max(1, Math.min((player as Player).rating, 5))
-        : 3,
-    note: typeof (player as Player).note === 'string' ? (player as Player).note : '',
   }));
 
   const schedule = ensureScheduleShape(
@@ -149,37 +147,28 @@ const normalizeImportedPayload = (payload: SnapshotBundle): {
     cappedPeriods,
   );
 
-  const settings: Settings = {
-    ...DEFAULT_SETTINGS,
-    ...payload.settings,
+  const breakAfter = Math.min(
+    Math.max(payload.settings.breakAfter ?? DEFAULT_SETTINGS.breakAfter, 0),
+    Math.max(cappedPeriods - 1, 0),
+  );
+
+  const injured = Array.isArray(payload.settings.injuredPlayerIds)
+    ? payload.settings.injuredPlayerIds.filter((id) => players.some((player) => player.id === id)).slice(0, 2)
+    : [];
+
+  const baseSettings: Settings = {
     playerCount: cappedPlayers,
     periodCount: cappedPeriods,
     activePerPeriod: ACTIVE_PER_PERIOD,
-    breakAfter: Math.min(
-      Math.max(payload.settings.breakAfter ?? DEFAULT_SETTINGS.breakAfter, 0),
-      Math.max(cappedPeriods - 1, 0),
-    ),
-    allowAcrossBreak: payload.settings.allowAcrossBreak ?? DEFAULT_SETTINGS.allowAcrossBreak,
-    maxConsecutive: sanitizeNullable(payload.settings.maxConsecutive),
-    maxConsecutiveH1: sanitizeNullable(payload.settings.maxConsecutiveH1),
-    maxConsecutiveH2: sanitizeNullable(payload.settings.maxConsecutiveH2),
-    minTotal: sanitizeNullable(payload.settings.minTotal),
-    maxTotal: sanitizeNullable(payload.settings.maxTotal),
+    breakAfter,
+    minTotal: 0,
+    maxTotal: 0,
+    maxConsecutive: null,
+    injuredPlayerIds: injured,
+    minimizeRuns: Boolean(payload.settings.minimizeRuns),
   };
 
-  if (settings.minTotal != null) {
-    settings.minTotal = Math.max(0, settings.minTotal);
-  }
-
-  if (settings.maxTotal != null) {
-    settings.maxTotal = Math.max(1, settings.maxTotal);
-  }
-
-  if (settings.minTotal != null && settings.maxTotal != null && settings.minTotal > settings.maxTotal) {
-    settings.maxTotal = settings.minTotal;
-  }
-
-  return { players, settings, schedule };
+  return { players, settings: applyAutoLimits(baseSettings), schedule };
 };
 
 const computePeriodLoads = (schedule: ScheduleMatrix, periodCount: number): number[] => {
@@ -198,28 +187,6 @@ const computePeriodLoads = (schedule: ScheduleMatrix, periodCount: number): numb
   return loads;
 };
 
-const computePeriodPower = (
-  schedule: ScheduleMatrix,
-  players: Player[],
-  periodCount: number,
-): number[] => {
-  const totals = Array(periodCount)
-    .fill(0)
-    .map(() => 0);
-
-  for (let column = 0; column < periodCount; column += 1) {
-    let sum = 0;
-    for (let row = 0; row < players.length; row += 1) {
-      if (schedule[row]?.[column]) {
-        sum += players[row]?.rating ?? 0;
-      }
-    }
-    totals[column] = sum;
-  }
-
-  return totals;
-};
-
 function App() {
   const persistedData = useMemo(() => {
     const snapshot = loadRosterSnapshot();
@@ -233,37 +200,44 @@ function App() {
     }
   }, []);
 
+  const initialState = useMemo(() => {
+    const baseSettings = persistedData?.settings ?? DEFAULT_SETTINGS;
+    const basePlayers = persistedData?.players ?? createInitialPlayers(baseSettings.playerCount);
+    const baseSchedule =
+      persistedData?.schedule ?? generateSnakeSchedule({ players: basePlayers, settings: baseSettings });
+    return { baseSettings, basePlayers, baseSchedule };
+  }, [persistedData]);
+
   const getDesktopMatch = () =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : false;
 
-  const [settings, setSettings] = useState<Settings>(() => {
-    if (persistedData?.settings) {
-      return persistedData.settings;
-    }
-    return { ...DEFAULT_SETTINGS };
-  });
-
-  const [players, setPlayers] = useState<Player[]>(() => {
-    if (persistedData?.players) {
-      return persistedData.players;
-    }
-    return createInitialPlayers(DEFAULT_SETTINGS.playerCount);
-  });
-
-  const [schedule, setSchedule] = useState<ScheduleMatrix>(() => {
-    if (persistedData?.schedule) {
-      return persistedData.schedule;
-    }
-    return createEmptySchedule(DEFAULT_SETTINGS.playerCount, DEFAULT_SETTINGS.periodCount);
-  });
+  const [settings, setSettings] = useState<Settings>(initialState.baseSettings);
+  const [players, setPlayers] = useState<Player[]>(initialState.basePlayers);
+  const [schedule, setSchedule] = useState<ScheduleMatrix>(initialState.baseSchedule);
+  const [rotationMode, setRotationMode] = useState<RotationMode>('snake');
+  const [scheduleHistory, setScheduleHistory] = useState<ScheduleMatrix[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [currentPresetId, setCurrentPresetId] = useState<string>('custom');
   const [isDesktop, setIsDesktop] = useState<boolean>(getDesktopMatch);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(() => getDesktopMatch());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pushHistory = useCallback(() => {
+    if (schedule.length === 0) {
+      return;
+    }
+    setScheduleHistory((history) => [cloneSchedule(schedule), ...history].slice(0, 25));
+  }, [schedule]);
 
-  const markCustomPreset = () => {
-    setCurrentPresetId((prev) => (prev === 'custom' ? prev : 'custom'));
+  const canUndo = scheduleHistory.length > 0;
+  const handleUndo = () => {
+    setScheduleHistory((history) => {
+      if (history.length === 0) {
+        return history;
+      }
+      const [previous, ...rest] = history;
+      setSchedule(previous);
+      setStatusMessage('Reverted last change.');
+      return rest;
+    });
   };
 
   useEffect(() => {
@@ -300,16 +274,6 @@ function App() {
     [schedule, settings.periodCount],
   );
 
-  const periodPower = useMemo(
-    () => computePeriodPower(schedule, players, settings.periodCount),
-    [schedule, players, settings.periodCount],
-  );
-
-  const appearanceCounts = useMemo(
-    () => computeAppearanceCounts(schedule, players),
-    [schedule, players],
-  );
-
   const unassignedCells = useMemo(() => {
     const totalRequired = settings.periodCount * settings.activePerPeriod;
     const filled = schedule.reduce((sum, row) => sum + row.filter(Boolean).length, 0);
@@ -343,6 +307,46 @@ function App() {
     return flagged;
   }, [violations]);
 
+  const refreshRotation = useCallback(
+    (mode: RotationMode, options: RefreshOptions = {}) => {
+      const basePlayers = options.players ?? players;
+      const baseSettings = options.settings ?? settings;
+      if (basePlayers.length === 0) {
+        return;
+      }
+      const generator =
+        mode === 'snake' ? generateSnakeSchedule : generateConstrainedRandomSchedule;
+      try {
+        const nextSchedule = generator({ players: basePlayers, settings: baseSettings });
+        if (options.addHistory !== false) {
+          pushHistory();
+        }
+        setSchedule(nextSchedule);
+        setRotationMode(mode);
+        if (typeof options.message === 'string') {
+          setStatusMessage(options.message);
+        } else if (!options.silent) {
+          setStatusMessage('Rotation refreshed.');
+        }
+      } catch (error) {
+        const fallback = error instanceof Error ? error.message : 'Unable to build rotation.';
+        setStatusMessage(fallback);
+      }
+    },
+    [players, settings, pushHistory],
+  );
+
+  const triggerAutoRefresh = useCallback(
+    (nextSettings: Settings, nextPlayers: Player[], message = 'Rotation refreshed.') => {
+      refreshRotation(rotationMode, {
+        settings: nextSettings,
+        players: nextPlayers,
+        message,
+      });
+    },
+    [refreshRotation, rotationMode],
+  );
+
   const toggleSettings = () => {
     if (isDesktop) {
       setIsSettingsOpen(true);
@@ -351,121 +355,54 @@ function App() {
     setIsSettingsOpen((prev) => !prev);
   };
 
-  const syncPlayers = (nextCount: number, baseSettings: Settings) => {
-    setPlayers((prev) => {
-      const palette = buildColorPalette(nextCount);
-      const sliced = prev.slice(0, nextCount).map((player, index) => ({
-        ...player,
-        color: palette[index],
-      }));
-      if (nextCount <= prev.length) {
-        return sliced;
-      }
-
-      const additions = Array.from({ length: nextCount - prev.length }, (_, offset) => {
-        const index = prev.length + offset;
-        return {
-          id: makePlayerId(),
-          name: `Player ${index + 1}`,
-          color: palette[index],
-          rating: 3,
-          note: '',
-        };
-      });
-      return [...sliced, ...additions];
-    });
-
-    setSchedule((prev) => ensureScheduleShape(prev, nextCount, baseSettings.periodCount));
-  };
-
-  const syncPeriods = (nextPeriodCount: number, baseSettings: Settings) => {
-    setSchedule((prev) => ensureScheduleShape(prev, baseSettings.playerCount, nextPeriodCount));
-  };
-
   const handlePlayerCountChange = (count: number) => {
-    markCustomPreset();
-    setSettings((prev) => {
-      const nextSettings = { ...prev, playerCount: count, activePerPeriod: ACTIVE_PER_PERIOD };
-      syncPlayers(count, nextSettings);
-      return nextSettings;
-    });
-  };
-
-  const handlePeriodCountChange = (count: number) => {
-    markCustomPreset();
-    setSettings((prev) => {
-      const nextBreak = Math.min(prev.breakAfter, Math.max(count - 1, 0));
-      const nextSettings = { ...prev, periodCount: count, breakAfter: nextBreak };
-      syncPeriods(count, nextSettings);
-      return nextSettings;
-    });
-  };
-
-  const handleBreakAfterChange = (value: number) => {
-    markCustomPreset();
-    setSettings((prev) => ({ ...prev, breakAfter: value }));
-  };
-
-  const handleRuleChange = (changes: Partial<Settings>) => {
-    markCustomPreset();
-    setSettings((prev) => ({ ...prev, ...changes, activePerPeriod: ACTIVE_PER_PERIOD }));
+    const nextCount = Math.max(5, Math.min(count, 16));
+    const nextPlayers = resizePlayers(players, nextCount);
+    const nextSettings = applyAutoLimits({ ...settings, playerCount: nextCount });
+    setPlayers(nextPlayers);
+    setSettings(nextSettings);
+    triggerAutoRefresh(nextSettings, nextPlayers, 'Rotation refreshed for new roster size.');
   };
 
   const handlePlayerNameChange = (playerId: string, name: string) => {
-    markCustomPreset();
     setPlayers((prev) =>
       prev.map((player) => (player.id === playerId ? { ...player, name } : player)),
     );
   };
 
-  const handlePlayerRatingChange = (playerId: string, rating: number) => {
-    markCustomPreset();
-    setPlayers((prev) =>
-      prev.map((player) => (player.id === playerId ? { ...player, rating } : player)),
-    );
-  };
-
-  const handlePlayerNoteChange = (playerId: string, note: string) => {
-    markCustomPreset();
-    setPlayers((prev) =>
-      prev.map((player) => (player.id === playerId ? { ...player, note } : player)),
-    );
-  };
-
-  const handlePresetSelect = (presetId: string) => {
-    if (presetId === 'custom') {
-      setCurrentPresetId('custom');
+  const handleToggleInjury = (playerId: string) => {
+    const isSelected = settings.injuredPlayerIds.includes(playerId);
+    if (isSelected) {
+      const nextIds = settings.injuredPlayerIds.filter((id) => id !== playerId);
+      const nextSettings = { ...settings, injuredPlayerIds: nextIds };
+      setSettings(nextSettings);
+      triggerAutoRefresh(nextSettings, players, 'Rotation refreshed for injury update.');
       return;
     }
-
-    const preset = RULE_PRESETS.find((item) => item.id === presetId);
-    if (!preset) {
-      setCurrentPresetId('custom');
+    if (settings.injuredPlayerIds.length >= 2) {
       return;
     }
-
-    setCurrentPresetId(preset.id);
-    const generatedSchedule = preset.generate({ players, settings });
-    setSchedule(generatedSchedule);
-    setStatusMessage(`Preset applied: ${preset.label}`);
+    const nextIds = [...settings.injuredPlayerIds, playerId];
+    const nextSettings = { ...settings, injuredPlayerIds: nextIds };
+    setSettings(nextSettings);
+    triggerAutoRefresh(nextSettings, players, 'Rotation refreshed for injury update.');
   };
 
-  const updateScheduleCell = (playerId: string, periodIndex: number, nextValue: boolean | null) => {
-    const rowIndex = playerIndexById.get(playerId);
-    if (typeof rowIndex === 'undefined') {
+  const handleToggleMinimizeRuns = (value: boolean) => {
+    if (value === settings.minimizeRuns) {
       return;
     }
-    setSchedule((prev) => {
-      if (!prev[rowIndex]) {
-        return prev;
-      }
-      const next = prev.map((row) => row.slice());
-      if (next[rowIndex][periodIndex] === nextValue) {
-        return prev;
-      }
-      next[rowIndex][periodIndex] = nextValue ?? false;
-      return next;
-    });
+    const nextSettings = applyAutoLimits({ ...settings, minimizeRuns: value });
+    setSettings(nextSettings);
+    triggerAutoRefresh(nextSettings, players);
+  };
+
+  const handleGenerateSnake = () => {
+    refreshRotation('snake', { message: 'Applied default snake order.' });
+  };
+
+  const handleGenerateRandom = () => {
+    refreshRotation('random', { message: 'Created a fresh random rotation.' });
   };
 
   const handleToggleCell = (playerId: string, periodIndex: number) => {
@@ -473,6 +410,7 @@ function App() {
     if (typeof rowIndex === 'undefined') {
       return;
     }
+    pushHistory();
     setSchedule((prev) => {
       if (!prev[rowIndex]) {
         return prev;
@@ -484,10 +422,23 @@ function App() {
   };
 
   const handleAssignPlayer = (playerId: string, periodIndex: number) => {
-    updateScheduleCell(playerId, periodIndex, true);
+    const rowIndex = playerIndexById.get(playerId);
+    if (typeof rowIndex === 'undefined') {
+      return;
+    }
+    pushHistory();
+    setSchedule((prev) => {
+      if (!prev[rowIndex]) {
+        return prev;
+      }
+      const next = prev.map((row) => row.slice());
+      next[rowIndex][periodIndex] = true;
+      return next;
+    });
   };
 
   const handleClearSchedule = () => {
+    pushHistory();
     setSchedule((prev) =>
       prev.map((row) =>
         row.map(() => false),
@@ -570,7 +521,8 @@ function App() {
       setSettings(normalized.settings);
       setPlayers(normalized.players);
       setSchedule(normalized.schedule);
-      setCurrentPresetId('custom');
+      setScheduleHistory([]);
+      setRotationMode('snake');
       setStatusMessage('Imported roster from file.');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Import failed.';
@@ -623,15 +575,11 @@ function App() {
           settings={settings}
           players={players}
           onPlayerCountChange={handlePlayerCountChange}
-          onPeriodCountChange={handlePeriodCountChange}
-          onBreakAfterChange={handleBreakAfterChange}
-          onRuleChange={handleRuleChange}
           onPlayerNameChange={handlePlayerNameChange}
-          onPlayerRatingChange={handlePlayerRatingChange}
-          onPlayerNoteChange={handlePlayerNoteChange}
-          presets={PRESET_OPTIONS}
-          currentPresetId={currentPresetId}
-          onPresetSelect={handlePresetSelect}
+          onToggleInjury={handleToggleInjury}
+          onToggleMinimizeRuns={handleToggleMinimizeRuns}
+          onGenerateSnake={handleGenerateSnake}
+          onGenerateRandom={handleGenerateRandom}
         />
       </aside>
 
@@ -642,7 +590,6 @@ function App() {
             settings={settings}
             schedule={schedule}
             periodLoads={periodLoads}
-            periodPower={periodPower}
             playerViolationCounts={playerViolationCounts}
             periodViolations={periodViolations}
             onToggleCell={handleToggleCell}
@@ -661,6 +608,9 @@ function App() {
                 <span className="status-value">{settings.activePerPeriod * settings.periodCount}</span>
               </div>
             )}
+            <button type="button" onClick={handleUndo} disabled={!canUndo}>
+              Undo
+            </button>
             <button type="button" onClick={handleClearSchedule}>
               Clear board
             </button>
@@ -680,14 +630,15 @@ function App() {
               />
             </label>
             {statusMessage && <span className="status-message">{statusMessage}</span>}
+            {violations.length > 0 && (
+              <ul className="inline-violations" role="alert">
+                {violations.map((violation) => (
+                  <li key={violation.id}>{violation.message}</li>
+                ))}
+              </ul>
+            )}
           </div>
         </main>
-
-        <AnalyticsPanel
-          players={players}
-          appearanceCounts={appearanceCounts}
-          violations={violations}
-        />
       </div>
     </div>
   );

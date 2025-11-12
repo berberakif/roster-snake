@@ -6,7 +6,6 @@ type Props = {
   settings: Settings;
   schedule: ScheduleMatrix;
   periodLoads: number[];
-  periodPower: number[];
   playerViolationCounts: Record<string, number>;
   periodViolations: Set<number>;
   onToggleCell: (playerId: string, periodIndex: number) => void;
@@ -23,7 +22,6 @@ export const RosterBoard = ({
   settings,
   schedule,
   periodLoads,
-  periodPower,
   playerViolationCounts,
   periodViolations,
   onToggleCell,
@@ -164,9 +162,6 @@ export const RosterBoard = ({
                 <div className="period-load">
                   {count}/{settings.activePerPeriod}
                 </div>
-                <div className="period-power" aria-label={`Period ${column + 1} power ${periodPower[column]}`}>
-                  Power {periodPower[column]}
-                </div>
                 {periodViolations.has(column) && (
                   <span className="header-warning" aria-label={`Warnings in period ${column + 1}`}>
                     !
@@ -190,10 +185,7 @@ export const RosterBoard = ({
               >
                 <div className="board-row-label">
                   <div className="player-chip" style={{ backgroundColor: player.color }} aria-hidden />
-                  <div
-                    className="player-name"
-                    title={player.note ? `${player.name} — ${player.note}` : player.name}
-                  >
+                  <div className="player-name" title={player.name}>
                     {player.name}
                   </div>
                   {hasPlayerViolations(player.id) && (

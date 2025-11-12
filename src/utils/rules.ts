@@ -21,17 +21,20 @@ export const computeAppearanceCounts = (
   return counts;
 };
 
-const longestRun = (flags: boolean[]): number => {
+const longestRunWithBreak = (flags: boolean[], breakAfter: number): number => {
   let best = 0;
   let current = 0;
-  for (const flag of flags) {
+  flags.forEach((flag, index) => {
+    if (breakAfter > 0 && index === breakAfter) {
+      current = 0;
+    }
     if (flag) {
       current += 1;
       best = Math.max(best, current);
     } else {
       current = 0;
     }
-  }
+  });
   return best;
 };
 
@@ -42,8 +45,9 @@ export const evaluateViolations = (
 ): Violation[] => {
   const violations: Violation[] = [];
   const periodCount = settings.periodCount;
+  const injuredIds = new Set(settings.injuredPlayerIds);
+  const breakAfter = Math.min(Math.max(settings.breakAfter, 0), periodCount);
 
-  // Period capacity
   for (let col = 0; col < periodCount; col += 1) {
     let activeCount = 0;
     for (let row = 0; row < players.length; row += 1) {
@@ -61,14 +65,11 @@ export const evaluateViolations = (
     }
   }
 
-  const breakAfter = Math.min(Math.max(settings.breakAfter, 0), periodCount);
-  const breakHasGap = breakAfter > 0 && breakAfter < periodCount;
-
   players.forEach((player, rowIndex) => {
     const row = schedule[rowIndex] ?? [];
     const total = row.reduce((sum, flag) => (flag ? sum + 1 : sum), 0);
 
-    if (settings.minTotal != null && total < settings.minTotal) {
+    if (total < settings.minTotal) {
       violations.push({
         id: `min-total-${player.id}`,
         message: `${player.name} plays ${total} (min ${settings.minTotal}).`,
@@ -77,7 +78,7 @@ export const evaluateViolations = (
       });
     }
 
-    if (settings.maxTotal != null && total > settings.maxTotal) {
+    if (total > settings.maxTotal) {
       violations.push({
         id: `max-total-${player.id}`,
         message: `${player.name} plays ${total} (max ${settings.maxTotal}).`,
@@ -86,8 +87,8 @@ export const evaluateViolations = (
       });
     }
 
-    if (settings.maxConsecutive != null && settings.maxConsecutive >= 0) {
-      const run = longestRun(row);
+    if (settings.maxConsecutive != null) {
+      const run = longestRunWithBreak(row, breakAfter);
       if (run > settings.maxConsecutive) {
         violations.push({
           id: `max-consecutive-${player.id}`,
@@ -98,43 +99,21 @@ export const evaluateViolations = (
       }
     }
 
-    if (breakAfter > 0) {
-      const firstHalf = row.slice(0, breakAfter);
-      const firstRun = longestRun(firstHalf);
-      if (settings.maxConsecutiveH1 != null && firstRun > settings.maxConsecutiveH1) {
-        violations.push({
-          id: `max-consecutive-h1-${player.id}`,
-          message: `${player.name} plays ${firstRun} in a row before break (limit ${settings.maxConsecutiveH1}).`,
-          scope: 'player',
-          playerId: player.id,
-        });
-      }
-    }
-
-    if (breakAfter < periodCount) {
-      const secondHalf = row.slice(breakAfter);
-      const secondRun = longestRun(secondHalf);
-      if (settings.maxConsecutiveH2 != null && secondRun > settings.maxConsecutiveH2) {
-        violations.push({
-          id: `max-consecutive-h2-${player.id}`,
-          message: `${player.name} plays ${secondRun} in a row after break (limit ${settings.maxConsecutiveH2}).`,
-          scope: 'player',
-          playerId: player.id,
-        });
-      }
-    }
-
-    if (!settings.allowAcrossBreak && breakHasGap) {
-      const before = row[breakAfter - 1] ?? false;
-      const after = row[breakAfter] ?? false;
-      if (before && after) {
-        violations.push({
-          id: `across-break-${player.id}`,
-          message: `${player.name} plays across the break (period ${breakAfter} and ${breakAfter + 1}).`,
-          scope: 'player',
-          playerId: player.id,
-          periodIndices: [breakAfter - 1, breakAfter],
-        });
+    if (injuredIds.has(player.id)) {
+      for (let col = 1; col < row.length; col += 1) {
+        if (col === breakAfter) {
+          continue;
+        }
+        if (row[col] && row[col - 1]) {
+          violations.push({
+            id: `injured-spacing-${player.id}-${col}`,
+            message: `${player.name} cannot play consecutive quarters while marked injured.`,
+            scope: 'player',
+            playerId: player.id,
+            periodIndices: [col - 1, col],
+          });
+          break;
+        }
       }
     }
   });

@@ -1,40 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import type { Player, Settings } from '../types';
-import {
-  generateBalancedSchedule,
-  generateKeyPeriodSchedule,
-  generateRandomSchedule,
-  generateSnakeSchedule,
-} from './assignment';
+import type { Player, ScheduleMatrix, Settings } from '../types';
+import { generateConstrainedRandomSchedule, generateSnakeSchedule } from './assignment';
 
-const samplePlayers: Player[] = [
-  { id: 'p1', name: 'A', color: '#f87171', rating: 5, note: '' },
-  { id: 'p2', name: 'B', color: '#60a5fa', rating: 4, note: '' },
-  { id: 'p3', name: 'C', color: '#34d399', rating: 3, note: '' },
-  { id: 'p4', name: 'D', color: '#fbbf24', rating: 2, note: '' },
-  { id: 'p5', name: 'E', color: '#a855f7', rating: 1, note: '' },
-  { id: 'p6', name: 'F', color: '#f472b6', rating: 1, note: '' },
-  { id: 'p7', name: 'G', color: '#22d3ee', rating: 1, note: '' },
-  { id: 'p8', name: 'H', color: '#94a3b8', rating: 1, note: '' },
-  { id: 'p9', name: 'I', color: '#4ade80', rating: 1, note: '' },
-  { id: 'p10', name: 'J', color: '#f97316', rating: 1, note: '' },
-];
+const makePlayers = (count: number): Player[] =>
+  Array.from({ length: count }, (_, index) => ({
+    id: `p${index + 1}`,
+    name: `Player ${index + 1}`,
+    color: '#f87171',
+  }));
 
-const sampleSettings: Settings = {
-  playerCount: samplePlayers.length,
+const buildSettings = (playerCount: number): Settings => ({
+  playerCount,
   periodCount: 8,
   activePerPeriod: 5,
   breakAfter: 4,
-  maxConsecutive: null,
-  maxConsecutiveH1: null,
-  maxConsecutiveH2: null,
-  allowAcrossBreak: false,
-  minTotal: null,
-  maxTotal: null,
-};
+  minTotal: Math.round((40 / playerCount) - 1),
+  maxTotal: Math.min(8, Math.round(40 / playerCount + 1)),
+  maxConsecutive: 3,
+  injuredPlayerIds: [],
+  minimizeRuns: false,
+});
 
-const getPeriodAssignments = (schedule: boolean[][]) => {
-  const periods: number[][] = [];
+const extractPeriodAssignments = (schedule: ScheduleMatrix): number[][] => {
+  const grid: number[][] = [];
   const periodCount = schedule[0]?.length ?? 0;
   for (let period = 0; period < periodCount; period += 1) {
     const assigned: number[] = [];
@@ -43,69 +31,65 @@ const getPeriodAssignments = (schedule: boolean[][]) => {
         assigned.push(playerIndex);
       }
     });
-    periods.push(assigned);
+    grid.push(assigned);
   }
-  return periods;
+  return grid;
 };
 
-const validateStructure = (schedule: boolean[][], settings: Settings) => {
-  const periods = getPeriodAssignments(schedule);
-  periods.forEach((assigned) => {
-    expect(assigned.length).toBe(settings.activePerPeriod);
-    const unique = new Set(assigned);
-    expect(unique.size).toBe(assigned.length);
+describe('generateSnakeSchedule', () => {
+  it('walks the roster in a continuous wave', () => {
+    const players = makePlayers(8);
+    const settings = buildSettings(players.length);
+    const schedule = generateSnakeSchedule({ players, settings });
+    const periods = extractPeriodAssignments(schedule);
+
+    expect(periods[0]).toEqual([0, 1, 2, 3, 4]);
+    expect([...periods[1]].sort()).toEqual([0, 1, 5, 6, 7]);
+    expect([...periods[2]].sort()).toEqual([2, 3, 4, 5, 6]);
   });
+});
 
-  const appearanceCounts = schedule.map((row) => row.filter(Boolean).length);
-  const min = Math.min(...appearanceCounts);
-  const max = Math.max(...appearanceCounts);
-  expect(max - min).toBeLessThanOrEqual(2);
-};
+describe('generateConstrainedRandomSchedule', () => {
+  it('respects injured spacing and total limits', () => {
+    const players = makePlayers(10);
+    const settings: Settings = {
+      ...buildSettings(players.length),
+      minTotal: 3,
+      maxTotal: 5,
+      maxConsecutive: 3,
+      injuredPlayerIds: [players[0].id, players[1].id],
+      minimizeRuns: true,
+    };
 
-describe('assignment strategies', () => {
-  it('random assignment honours structure', () => {
-    const schedule = generateRandomSchedule({ players: samplePlayers, settings: sampleSettings });
-    validateStructure(schedule, sampleSettings);
-  });
+    const schedule = generateConstrainedRandomSchedule({ players, settings });
+    const periodCount = settings.periodCount;
+    const counts = schedule.map((row) => row.filter(Boolean).length);
 
-  it('balanced assignment keeps period power close', () => {
-    const schedule = generateBalancedSchedule({ players: samplePlayers, settings: sampleSettings });
-    validateStructure(schedule, sampleSettings);
-    const periods = getPeriodAssignments(schedule);
-    const totals = periods.map((assigned) =>
-      assigned.reduce((sum, index) => sum + (samplePlayers[index]?.rating ?? 0), 0),
-    );
-    const min = Math.min(...totals);
-    const max = Math.max(...totals);
-    expect(max - min).toBeLessThanOrEqual(samplePlayers[0].rating);
-  });
-
-  it('anchor assignment prioritises elite players in key periods', () => {
-    const schedule = generateKeyPeriodSchedule({ players: samplePlayers, settings: sampleSettings });
-    validateStructure(schedule, sampleSettings);
-    const periods = getPeriodAssignments(schedule);
-    const targetIndices = new Set<number>([0, sampleSettings.periodCount - 1, sampleSettings.breakAfter]);
-    const anchorPoolSize = Math.min(samplePlayers.length, Math.max(sampleSettings.activePerPeriod + 2, 7));
-    const anchorPool = new Set(Array.from({ length: anchorPoolSize }, (_, index) => index));
-
-    targetIndices.forEach((periodIndex) => {
-      if (periodIndex < 0 || periodIndex >= periods.length) {
-        return;
-      }
-      const assigned = periods[periodIndex];
-      assigned.forEach((playerIndex) => {
-        expect(anchorPool.has(playerIndex)).toBe(true);
-      });
+    counts.forEach((total) => {
+      expect(total).toBeGreaterThanOrEqual(settings.minTotal);
+      expect(total).toBeLessThanOrEqual(settings.maxTotal);
     });
-  });
 
-  it('snake assignment follows deterministic wave', () => {
-    const schedule = generateSnakeSchedule({ players: samplePlayers, settings: sampleSettings });
-    validateStructure(schedule, sampleSettings);
-    const periods = getPeriodAssignments(schedule);
-    const firstPeriod = periods[0];
-    expect(firstPeriod).toEqual([0, 1, 2, 3, 4]);
-    const secondPeriod = periods[1];
-    expect(secondPeriod).toEqual([5, 6, 7, 8, 9]);
+    for (let period = 0; period < periodCount; period += 1) {
+      const activePlayers = schedule.reduce((list, row, index) => {
+        if (row[period]) {
+          list.push(index);
+        }
+        return list;
+      }, [] as number[]);
+      expect(activePlayers).toHaveLength(settings.activePerPeriod);
+      expect(new Set(activePlayers).size).toBe(settings.activePerPeriod);
+    }
+
+    settings.injuredPlayerIds.forEach((injuredId) => {
+      const rowIndex = players.findIndex((player) => player.id === injuredId);
+      const row = schedule[rowIndex];
+      for (let period = 1; period < row.length; period += 1) {
+        if (period === settings.breakAfter) {
+          continue;
+        }
+        expect(!(row[period] && row[period - 1])).toBe(true);
+      }
+    });
   });
 });
